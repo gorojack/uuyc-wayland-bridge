@@ -1,0 +1,13 @@
+[Unit]
+Description=Generic Wayland to GNOME Mutter D-Bus Bridge (for UU Remote)
+PartOf=graphical-session.target
+After=graphical-session.target xdg-desktop-portal.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/mutter-wayland-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

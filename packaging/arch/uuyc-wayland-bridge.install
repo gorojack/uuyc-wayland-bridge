@@ -1,0 +1,18 @@
+post_install() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "==> To enable the Wayland bridge for your user session, run:"
+    echo "    systemctl --user enable --now uuyc-wayland-bridge.service"
+    echo "==> Then restart uuyc.service:"
+    echo "    sudo systemctl restart uuyc.service"
+}
+
+post_upgrade() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "==> Restart the user bridge and uuyc.service if needed:"
+    echo "    systemctl --user restart uuyc-wayland-bridge.service"
+    echo "    sudo systemctl restart uuyc.service"
+}
+
+post_remove() {
+    systemctl daemon-reload >/dev/null 2>&1 || true
+}

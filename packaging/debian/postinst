@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    echo "To enable the Wayland bridge for your user session, run:"
+    echo "  systemctl --user enable --now uuyc-wayland-bridge.service"
+    echo "Then restart uuyc.service:"
+    echo "  sudo systemctl restart uuyc.service"
+fi

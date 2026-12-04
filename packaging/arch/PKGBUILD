@@ -1,0 +1,27 @@
+pkgname=uuyc-wayland-bridge
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Generic Wayland to GNOME Mutter D-Bus bridge for UU Remote (uuyc) on non-GNOME compositors"
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'glib2' 'wayland' 'xdg-desktop-portal')
+makedepends=('gcc' 'pkgconf' 'wayland')
+optdepends=(
+    'uuyc: NetEase UU Remote client'
+    'xdg-desktop-portal-kde: KDE Plasma Wayland portal backend'
+    'xdg-desktop-portal-wlr: wlroots portal backend'
+    'xdg-desktop-portal-hyprland: Hyprland portal backend'
+)
+install=uuyc-wayland-bridge.install
+source=("${pkgname}-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/mutter-wayland-bridge"
+    make
+}
+
+package() {
+    cd "$srcdir/mutter-wayland-bridge"
+    make install DESTDIR="$pkgdir" PREFIX=/usr
+}

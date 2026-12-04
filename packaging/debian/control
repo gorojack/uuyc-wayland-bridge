@@ -1,0 +1,12 @@
+Package: uuyc-wayland-bridge
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: mutter-wayland-bridge contributors
+Depends: libc6, libglib2.0-0t64 | libglib2.0-0, libwayland-client0, xdg-desktop-portal
+Description: Generic Wayland to GNOME Mutter D-Bus bridge for UU Remote (uuyc)
+ Bridges org.gnome.Mutter.{DisplayConfig,RemoteDesktop,ScreenCast} to
+ standard Wayland (wl_output + xdg-output) and XDG Desktop Portal so
+ uuyc can act as a controlled host on KDE Plasma Wayland, Hyprland, Sway,
+ and other non-GNOME Wayland compositors.
