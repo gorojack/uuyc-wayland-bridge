@@ -27,7 +27,7 @@ PROTO_C   := $(BUILDDIR)/xdg-output-protocol.c
 BRIDGE_BIN := $(BUILDDIR)/mutter-wayland-bridge
 SHIM_SO    := $(BUILDDIR)/libuuyc_dbus_fix.so
 
-.PHONY: all install clean deb arch
+.PHONY: all test install clean deb arch
 
 all: $(BRIDGE_BIN) $(SHIM_SO)
 
@@ -40,9 +40,15 @@ $(PROTO_H): $(PROTO_XML) | $(BUILDDIR)
 $(PROTO_C): $(PROTO_XML) | $(BUILDDIR)
 	$(WAYLAND_SCANNER) private-code $< $@
 
-$(BRIDGE_BIN): src/bridge.c $(PROTO_C) $(PROTO_H) | $(BUILDDIR)
+$(BRIDGE_BIN): src/bridge.c src/keymap.c src/keymap.h $(PROTO_C) $(PROTO_H) | $(BUILDDIR)
 	$(CC) $(CFLAGS_COMMON) -I$(BUILDDIR) $(GLIB_CFLAGS) \
-		-o $@ src/bridge.c $(PROTO_C) $(GLIB_LIBS)
+		-o $@ src/bridge.c src/keymap.c $(PROTO_C) $(GLIB_LIBS)
+
+test: $(BUILDDIR)/test_keymap
+	$(BUILDDIR)/test_keymap
+
+$(BUILDDIR)/test_keymap: tests/test_keymap.c src/keymap.c src/keymap.h | $(BUILDDIR)
+	$(CC) $(CFLAGS_COMMON) -Isrc -o $@ tests/test_keymap.c src/keymap.c
 
 $(SHIM_SO): src/uuyc_dbus_fix.c | $(BUILDDIR)
 	$(CC) $(CFLAGS_COMMON) -shared -fPIC \
@@ -70,7 +76,7 @@ deb: all
 arch:
 	mkdir -p $(BUILDDIR)/arch
 	cp packaging/arch/* $(BUILDDIR)/arch/
-	tar --exclude='./build' --exclude='./.git' -czf $(BUILDDIR)/arch/$(PKGNAME)-$(VERSION).tar.gz -C .. mutter-wayland-bridge
+	tar --exclude='./build' --exclude='./.git' --transform='s,^\.,mutter-wayland-bridge,' -czf $(BUILDDIR)/arch/$(PKGNAME)-$(VERSION).tar.gz .
 	cd $(BUILDDIR)/arch && makepkg -f
 
 clean:
