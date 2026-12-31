@@ -9,6 +9,7 @@
 #include <gio/gio.h>
 #include <glib-unix.h>
 #include <glib.h>
+#include <linux/input-event-codes.h>
 #include <math.h>
 #include <signal.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
+#include "keymap.h"
 #include "xdg-output-client-protocol.h"
 
 #define PORTAL_BUS "org.freedesktop.portal.Desktop"
@@ -27,9 +29,21 @@
 #define PORTAL_RD_IFACE "org.freedesktop.portal.RemoteDesktop"
 #define PORTAL_SC_IFACE "org.freedesktop.portal.ScreenCast"
 #define PORTAL_REQ_IFACE "org.freedesktop.portal.Request"
+#define KLIPPER_BUS "org.kde.klipper"
+#define KLIPPER_PATH "/klipper"
+#define KLIPPER_IFACE "org.kde.klipper.klipper"
 #define PID_FILE "/tmp/mutter-wayland-bridge.pid"
 #define MAX_OUTPUTS 32
 #define MAX_WARM_STREAMS 32
+#define MAX_ACTIVE_KEYSYMS 32
+#define UNICODE_FLUSH_DELAY_MS 18
+#define CLIPBOARD_PASTE_SETTLE_US 8000
+#define CLIPBOARD_RESTORE_DELAY_MS 400
+#define CSU_TIMEOUT_MS 80
+#define DEFERRED_MOD_TIMEOUT_MS 40
+#define CSU_MAX_HEX 6
+#define CSU_MAX_EVENTS 24
+#define OUTPUT_CACHE_TTL_US 1000000 /* 1s cache for DisplayConfig bursts */
 
 static void log_msg(const char *fmt, ...) {
     time_t now = time(NULL);
@@ -358,6 +372,39 @@ typedef struct {
     SessionState *session;
 } StreamState;
 
+typedef enum {
+    KEYSYM_MODE_EVDEV = 0,
+    KEYSYM_MODE_PORTAL = 1,
+} KeysymMode;
+
+typedef enum {
+    UNICODE_MODE_CLIPBOARD = 0,
+    UNICODE_MODE_PORTAL = 1,
+} UnicodeMode;
+
+typedef enum {
+    PASTE_CTRL_V = 0,
+    PASTE_CTRL_SHIFT_V = 1,
+    PASTE_SHIFT_INSERT = 2,
+} PasteShortcut;
+
+typedef enum {
+    CSU_IDLE = 0,
+    CSU_WAIT_RELEASE = 1,
+    CSU_COLLECT_HEX = 2,
+} CsuState;
+
+typedef struct {
+    uint32_t keycode;
+    gboolean pressed;
+} RawKeyEvent;
+
+typedef struct {
+    uint32_t keysym;
+    uint32_t evdev_code;
+    int need_shift;
+} ActiveKeysym;
+
 struct SessionState {
     char *id;
     char *rd_path;
@@ -365,7 +412,58 @@ struct SessionState {
     char *portal_session;
     GPtrArray *streams; /* StreamState* */
     gboolean started;
+
+    /* Keyboard modifier & keysym-to-evdev tracking */
+    gboolean remote_lshift;
+    gboolean remote_rshift;
+    gboolean remote_lctrl;
+    gboolean remote_rctrl;
+    gboolean remote_lalt;
+    gboolean remote_ralt;
+    gboolean remote_lmeta;
+    gboolean remote_rmeta;
+    gboolean synth_shift_active;
+    uint32_t deferred_mods[2];
+    int deferred_mod_count;
+    guint deferred_mod_timer;
+    ActiveKeysym active_keysyms[MAX_ACTIVE_KEYSYMS];
+    int num_active_keysyms;
+
+    /* Ctrl+Shift+U <hex> Enter decoder (for uuyc mobile/iPad soft keyboard) */
+    CsuState csu_state;
+    gboolean csu_u_down;
+    uint32_t csu_ctrl_code;
+    uint32_t csu_shift_code;
+    uint32_t csu_swallow_commit_up;
+    char csu_hex[CSU_MAX_HEX + 1];
+    int csu_hex_len;
+    RawKeyEvent csu_events[CSU_MAX_EVENTS];
+    int csu_num_events;
+    guint csu_timer;
+
+    /* Buffered Unicode/CJK commit pipeline */
+    GString *unicode_buf;
+    GArray *unicode_raw_keysyms; /* uint32_t */
+    guint unicode_flush_timer;
+    char *saved_clipboard;
+    char *last_injected_text;
+    guint clipboard_restore_timer;
 };
+
+typedef enum {
+    PI_GENERIC = 0,
+    PI_MOTION_REL = 1,
+    PI_MOTION_ABS = 2,
+} PortalInputKind;
+
+typedef struct {
+    PortalInputKind kind;
+    const char *method;
+    char *ps;
+    GVariant *params;
+    uint32_t node_id;
+    double x, y;
+} PortalInputItem;
 
 typedef struct {
     GDBusConnection *conn;
@@ -379,6 +477,17 @@ typedef struct {
     GHashTable *streams;     /* stream_path -> StreamState* */
     WarmPortal warm_portal;
     GMainLoop *main_loop;
+    GQueue *portal_queue;
+    gboolean portal_in_flight;
+    OutputInfo cached_outputs[MAX_OUTPUTS];
+    int cached_output_count;
+    gint64 cached_outputs_ts_us;
+    gboolean debug_input;
+    gboolean csu_enabled;
+    gboolean invert_scroll;
+    KeysymMode keysym_mode;
+    UnicodeMode unicode_mode;
+    PasteShortcut paste_shortcut;
 } BridgeServer;
 
 static BridgeServer g_srv;
@@ -423,6 +532,114 @@ static void save_restore_token(const char *token) {
 }
 
 /* ---------------- Portal Helpers ---------------- */
+
+/*
+ * xdg-desktop-portal dispatches each RemoteDesktop Notify* method in its own
+ * worker thread (HANDLE_METHOD_INVOCATIONS_IN_THREAD), so firing concurrent
+ * async D-Bus calls can reorder key release ahead of key press and leave a key
+ * stuck repeating forever. We serialize all Notify* calls through a single-in-
+ * flight async FIFO queue (non-blocking for the main loop & uuyc_server) while
+ * coalescing consecutive pointer motion events to keep latency minimal.
+ */
+static void portal_queue_pump(void);
+
+static void on_portal_queue_done(GObject *source_object, GAsyncResult *res, gpointer user_data) {
+    const char *method = user_data;
+    GError *err = NULL;
+    GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &err);
+    if (r) {
+        g_variant_unref(r);
+    } else if (err) {
+        log_msg("Portal async %s failed: %s", method ? method : "call", err->message);
+        g_error_free(err);
+    }
+    g_srv.portal_in_flight = FALSE;
+    portal_queue_pump();
+}
+
+static void portal_queue_pump(void) {
+    if (g_srv.portal_in_flight || !g_srv.portal_queue || g_queue_is_empty(g_srv.portal_queue))
+        return;
+
+    PortalInputItem *item = g_queue_pop_head(g_srv.portal_queue);
+    if (!item) return;
+
+    GVariant *args = NULL;
+    gboolean unref_args = FALSE;
+    if (item->kind == PI_MOTION_REL) {
+        args = g_variant_new("(oa{sv}dd)", item->ps, NULL, item->x, item->y);
+    } else if (item->kind == PI_MOTION_ABS) {
+        args = g_variant_new("(oa{sv}udd)", item->ps, NULL, item->node_id, item->x, item->y);
+    } else {
+        args = item->params;
+        unref_args = TRUE;
+    }
+
+    g_srv.portal_in_flight = TRUE;
+    g_dbus_connection_call(
+        g_srv.conn,
+        PORTAL_BUS,
+        PORTAL_PATH,
+        PORTAL_RD_IFACE,
+        item->method,
+        args,
+        NULL,
+        G_DBUS_CALL_FLAGS_NONE,
+        5000,
+        NULL,
+        on_portal_queue_done,
+        (gpointer)item->method);
+
+    if (unref_args && args)
+        g_variant_unref(args);
+    g_free(item->ps);
+    g_free(item);
+}
+
+static void portal_enqueue_generic(const char *method, GVariant *params) {
+    PortalInputItem *item = g_new0(PortalInputItem, 1);
+    item->kind = PI_GENERIC;
+    item->method = method;
+    item->params = g_variant_ref_sink(params);
+    g_queue_push_tail(g_srv.portal_queue, item);
+    portal_queue_pump();
+}
+
+static void portal_enqueue_motion_rel(const char *ps, double dx, double dy) {
+    PortalInputItem *tail = g_queue_peek_tail(g_srv.portal_queue);
+    if (tail && tail->kind == PI_MOTION_REL && tail->ps && strcmp(tail->ps, ps) == 0) {
+        tail->x += dx;
+        tail->y += dy;
+        return;
+    }
+    PortalInputItem *item = g_new0(PortalInputItem, 1);
+    item->kind = PI_MOTION_REL;
+    item->method = "NotifyPointerMotion";
+    item->ps = g_strdup(ps);
+    item->x = dx;
+    item->y = dy;
+    g_queue_push_tail(g_srv.portal_queue, item);
+    portal_queue_pump();
+}
+
+static void portal_enqueue_motion_abs(const char *ps, uint32_t node_id, double x, double y) {
+    PortalInputItem *tail = g_queue_peek_tail(g_srv.portal_queue);
+    if (tail && tail->kind == PI_MOTION_ABS && tail->node_id == node_id &&
+        tail->ps && strcmp(tail->ps, ps) == 0) {
+        tail->x = x;
+        tail->y = y;
+        return;
+    }
+    PortalInputItem *item = g_new0(PortalInputItem, 1);
+    item->kind = PI_MOTION_ABS;
+    item->method = "NotifyPointerMotionAbsolute";
+    item->ps = g_strdup(ps);
+    item->node_id = node_id;
+    item->x = x;
+    item->y = y;
+    g_queue_push_tail(g_srv.portal_queue, item);
+    portal_queue_pump();
+}
 
 static GVariant *portal_call_sync(const char *iface, const char *method,
                                   GVariant *params, int timeout_ms, GError **err) {
@@ -723,6 +940,24 @@ static guint export_object(const char *path, const char *iface_name,
 
 /* ---------------- DisplayConfig ---------------- */
 
+static int query_wayland_outputs_cached(OutputInfo *out, int max_out) {
+    gint64 now = g_get_monotonic_time();
+    if (g_srv.cached_output_count > 0 &&
+        (now - g_srv.cached_outputs_ts_us) < OUTPUT_CACHE_TTL_US) {
+        int n = g_srv.cached_output_count < max_out ? g_srv.cached_output_count : max_out;
+        memcpy(out, g_srv.cached_outputs, (size_t)n * sizeof(OutputInfo));
+        return n;
+    }
+    int n = query_wayland_outputs(out, max_out);
+    if (n > 0) {
+        int save = n < MAX_OUTPUTS ? n : MAX_OUTPUTS;
+        memcpy(g_srv.cached_outputs, out, (size_t)save * sizeof(OutputInfo));
+        g_srv.cached_output_count = save;
+        g_srv.cached_outputs_ts_us = now;
+    }
+    return n;
+}
+
 static void handle_display_config(GDBusConnection *conn, const gchar *sender,
                                   const gchar *path, const gchar *iface,
                                   const gchar *method, GVariant *params,
@@ -731,7 +966,7 @@ static void handle_display_config(GDBusConnection *conn, const gchar *sender,
 
     if (strcmp(method, "GetCurrentState") == 0) {
         OutputInfo outputs[MAX_OUTPUTS];
-        int n = query_wayland_outputs(outputs, MAX_OUTPUTS);
+        int n = query_wayland_outputs_cached(outputs, MAX_OUTPUTS);
         if (n < 0) {
             g_dbus_method_invocation_return_dbus_error(
                 invocation, "org.freedesktop.DBus.Error.Failed", "Failed to query Wayland outputs");
@@ -919,7 +1154,10 @@ static gboolean emit_one_warm_idle(gpointer user_data) {
     return G_SOURCE_REMOVE;
 }
 
+static void reset_keyboard_state(SessionState *state);
+
 static void stop_session(SessionState *state) {
+    reset_keyboard_state(state);
     gboolean is_warm = g_srv.warm_portal.ready &&
                        state->portal_session &&
                        strcmp(state->portal_session, g_srv.warm_portal.session_handle) == 0;
@@ -1019,6 +1257,720 @@ static void start_session(SessionState *state, GDBusMethodInvocation *invocation
     }
 }
 
+/* ---------------- Keyboard Mapping & Unicode Input ---------------- */
+
+static void portal_notify_keycode(const char *ps, uint32_t keycode, gboolean pressed) {
+    portal_enqueue_generic(
+        "NotifyKeyboardKeycode",
+        g_variant_new("(oa{sv}iu)", ps, NULL, (gint32)keycode, pressed ? 1u : 0u));
+}
+
+static void portal_notify_keysym(const char *ps, uint32_t keysym, gboolean pressed) {
+    portal_enqueue_generic(
+        "NotifyKeyboardKeysym",
+        g_variant_new("(oa{sv}iu)", ps, NULL, (gint32)keysym, pressed ? 1u : 0u));
+}
+
+static void update_remote_modifier(SessionState *state, uint32_t evdev_code, gboolean pressed) {
+    switch (evdev_code) {
+        case KEY_LEFTSHIFT:  state->remote_lshift = pressed; break;
+        case KEY_RIGHTSHIFT: state->remote_rshift = pressed; break;
+        case KEY_LEFTCTRL:   state->remote_lctrl  = pressed; break;
+        case KEY_RIGHTCTRL:  state->remote_rctrl  = pressed; break;
+        case KEY_LEFTALT:    state->remote_lalt   = pressed; break;
+        case KEY_RIGHTALT:   state->remote_ralt   = pressed; break;
+        case KEY_LEFTMETA:   state->remote_lmeta  = pressed; break;
+        case KEY_RIGHTMETA:  state->remote_rmeta  = pressed; break;
+        default: break;
+    }
+}
+
+static gboolean remote_shift_held(const SessionState *state) {
+    return state->remote_lshift || state->remote_rshift;
+}
+
+static gboolean remote_ctrl_held(const SessionState *state) {
+    return state->remote_lctrl || state->remote_rctrl;
+}
+
+static gboolean remote_alt_meta_held(const SessionState *state) {
+    return state->remote_lalt || state->remote_ralt ||
+           state->remote_lmeta || state->remote_rmeta;
+}
+
+static void flush_deferred_mods(SessionState *state) {
+    if (state->deferred_mod_timer) {
+        g_source_remove(state->deferred_mod_timer);
+        state->deferred_mod_timer = 0;
+    }
+    if (state->deferred_mod_count <= 0) return;
+    int n = state->deferred_mod_count;
+    uint32_t mods[2];
+    for (int i = 0; i < n; i++) mods[i] = state->deferred_mods[i];
+    state->deferred_mod_count = 0;
+    if (state->portal_session) {
+        for (int i = 0; i < n; i++) {
+            portal_notify_keycode(state->portal_session, mods[i], TRUE);
+        }
+    }
+}
+
+static gboolean on_deferred_mod_timeout(gpointer user_data) {
+    SessionState *state = user_data;
+    state->deferred_mod_timer = 0;
+    flush_deferred_mods(state);
+    return G_SOURCE_REMOVE;
+}
+
+static void push_deferred_mod(SessionState *state, uint32_t keycode) {
+    if (state->deferred_mod_count < 2) {
+        state->deferred_mods[state->deferred_mod_count++] = keycode;
+    }
+    if (state->deferred_mod_timer) {
+        g_source_remove(state->deferred_mod_timer);
+    }
+    state->deferred_mod_timer = g_timeout_add(
+        DEFERRED_MOD_TIMEOUT_MS, on_deferred_mod_timeout, state);
+}
+
+static gboolean drop_deferred_mod(SessionState *state, uint32_t keycode) {
+    for (int i = 0; i < state->deferred_mod_count; i++) {
+        if (state->deferred_mods[i] == keycode) {
+            if (i == 0 && state->deferred_mod_count == 2) {
+                state->deferred_mods[0] = state->deferred_mods[1];
+            }
+            state->deferred_mod_count--;
+            if (state->deferred_mod_count == 0 && state->deferred_mod_timer) {
+                g_source_remove(state->deferred_mod_timer);
+                state->deferred_mod_timer = 0;
+            }
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void release_synth_shift(SessionState *state) {
+    if (!state->synth_shift_active) return;
+    if (state->portal_session && !remote_shift_held(state)) {
+        portal_notify_keycode(state->portal_session, KEY_LEFTSHIFT, FALSE);
+    }
+    state->synth_shift_active = FALSE;
+}
+
+static void record_active_keysym(SessionState *state, uint32_t keysym,
+                                 uint32_t evdev_code, int need_shift) {
+    for (int i = 0; i < state->num_active_keysyms; i++) {
+        if (state->active_keysyms[i].keysym == keysym) {
+            state->active_keysyms[i].evdev_code = evdev_code;
+            state->active_keysyms[i].need_shift = need_shift;
+            return;
+        }
+    }
+    if (state->num_active_keysyms >= MAX_ACTIVE_KEYSYMS) {
+        memmove(&state->active_keysyms[0], &state->active_keysyms[1],
+                (MAX_ACTIVE_KEYSYMS - 1) * sizeof(ActiveKeysym));
+        state->num_active_keysyms = MAX_ACTIVE_KEYSYMS - 1;
+    }
+    ActiveKeysym *ak = &state->active_keysyms[state->num_active_keysyms++];
+    ak->keysym = keysym;
+    ak->evdev_code = evdev_code;
+    ak->need_shift = need_shift;
+}
+
+static gboolean remove_active_keysym(SessionState *state, uint32_t keysym, uint32_t *out_evdev) {
+    for (int i = 0; i < state->num_active_keysyms; i++) {
+        if (state->active_keysyms[i].keysym == keysym) {
+            if (out_evdev) *out_evdev = state->active_keysyms[i].evdev_code;
+            if (i + 1 < state->num_active_keysyms) {
+                memmove(&state->active_keysyms[i], &state->active_keysyms[i + 1],
+                        (size_t)(state->num_active_keysyms - i - 1) * sizeof(ActiveKeysym));
+            }
+            state->num_active_keysyms--;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static gboolean has_active_shifted_keysym(const SessionState *state) {
+    for (int i = 0; i < state->num_active_keysyms; i++) {
+        if (state->active_keysyms[i].need_shift)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static char *klipper_get_clipboard(void) {
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_sync(
+        g_srv.conn,
+        KLIPPER_BUS,
+        KLIPPER_PATH,
+        KLIPPER_IFACE,
+        "getClipboardContents",
+        NULL,
+        G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1000,
+        NULL,
+        &err);
+    if (!ret) {
+        if (err) g_error_free(err);
+        return NULL;
+    }
+    const gchar *s = NULL;
+    g_variant_get(ret, "(&s)", &s);
+    char *copy = s ? g_strdup(s) : NULL;
+    g_variant_unref(ret);
+    return copy;
+}
+
+static gboolean klipper_set_clipboard(const char *text) {
+    GError *err = NULL;
+    GVariant *ret = g_dbus_connection_call_sync(
+        g_srv.conn,
+        KLIPPER_BUS,
+        KLIPPER_PATH,
+        KLIPPER_IFACE,
+        "setClipboardContents",
+        g_variant_new("(s)", text),
+        NULL,
+        G_DBUS_CALL_FLAGS_NONE,
+        1000,
+        NULL,
+        &err);
+    if (!ret) {
+        if (g_srv.debug_input && err)
+            log_msg("Klipper setClipboardContents failed: %s", err->message);
+        if (err) g_error_free(err);
+        return FALSE;
+    }
+    g_variant_unref(ret);
+    return TRUE;
+}
+
+static gboolean wl_copy_set_clipboard(const char *text) {
+    gchar *argv[] = { "wl-copy", "--type", "text/plain;charset=utf-8", NULL };
+    gint stdin_fd = -1;
+    GError *err = NULL;
+    if (!g_spawn_async_with_pipes(
+            NULL, argv, NULL,
+            G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+            NULL, NULL, NULL, &stdin_fd, NULL, NULL, &err)) {
+        if (g_srv.debug_input && err)
+            log_msg("wl-copy fallback unavailable: %s", err->message);
+        if (err) g_error_free(err);
+        return FALSE;
+    }
+    size_t len = strlen(text);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(stdin_fd, text + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(stdin_fd);
+    return (off == len);
+}
+
+static gboolean on_clipboard_restore_timeout(gpointer user_data) {
+    SessionState *state = user_data;
+    state->clipboard_restore_timer = 0;
+    if (state->saved_clipboard && state->last_injected_text) {
+        char *cur = klipper_get_clipboard();
+        if (cur && strcmp(cur, state->last_injected_text) == 0) {
+            klipper_set_clipboard(state->saved_clipboard);
+            if (g_srv.debug_input)
+                log_msg("Restored previous clipboard contents");
+        }
+        g_free(cur);
+    }
+    g_clear_pointer(&state->saved_clipboard, g_free);
+    g_clear_pointer(&state->last_injected_text, g_free);
+    return G_SOURCE_REMOVE;
+}
+
+static void send_paste_shortcut(SessionState *state) {
+    const char *ps = state->portal_session;
+    if (!ps) return;
+
+    flush_deferred_mods(state);
+    release_synth_shift(state);
+
+    gboolean had_ctrl = state->remote_lctrl || state->remote_rctrl;
+    gboolean had_shift = remote_shift_held(state);
+
+    switch (g_srv.paste_shortcut) {
+        case PASTE_CTRL_SHIFT_V:
+            if (!had_ctrl)  portal_notify_keycode(ps, KEY_LEFTCTRL, TRUE);
+            if (!had_shift) portal_notify_keycode(ps, KEY_LEFTSHIFT, TRUE);
+            portal_notify_keycode(ps, KEY_V, TRUE);
+            portal_notify_keycode(ps, KEY_V, FALSE);
+            if (!had_shift) portal_notify_keycode(ps, KEY_LEFTSHIFT, FALSE);
+            if (!had_ctrl)  portal_notify_keycode(ps, KEY_LEFTCTRL, FALSE);
+            break;
+        case PASTE_SHIFT_INSERT:
+            if (!had_shift) portal_notify_keycode(ps, KEY_LEFTSHIFT, TRUE);
+            portal_notify_keycode(ps, KEY_INSERT, TRUE);
+            portal_notify_keycode(ps, KEY_INSERT, FALSE);
+            if (!had_shift) portal_notify_keycode(ps, KEY_LEFTSHIFT, FALSE);
+            break;
+        case PASTE_CTRL_V:
+        default:
+            if (had_shift) {
+                if (state->remote_lshift) portal_notify_keycode(ps, KEY_LEFTSHIFT, FALSE);
+                if (state->remote_rshift) portal_notify_keycode(ps, KEY_RIGHTSHIFT, FALSE);
+            }
+            if (!had_ctrl) portal_notify_keycode(ps, KEY_LEFTCTRL, TRUE);
+            portal_notify_keycode(ps, KEY_V, TRUE);
+            portal_notify_keycode(ps, KEY_V, FALSE);
+            if (!had_ctrl) portal_notify_keycode(ps, KEY_LEFTCTRL, FALSE);
+            if (had_shift) {
+                if (state->remote_lshift) portal_notify_keycode(ps, KEY_LEFTSHIFT, TRUE);
+                if (state->remote_rshift) portal_notify_keycode(ps, KEY_RIGHTSHIFT, TRUE);
+            }
+            break;
+    }
+}
+
+static void flush_unicode_buffer(SessionState *state) {
+    if (state->unicode_flush_timer) {
+        g_source_remove(state->unicode_flush_timer);
+        state->unicode_flush_timer = 0;
+    }
+    if (!state->unicode_buf || state->unicode_buf->len == 0)
+        return;
+
+    char *text = g_strdup(state->unicode_buf->str);
+    g_string_truncate(state->unicode_buf, 0);
+
+    guint n_raw = state->unicode_raw_keysyms ? state->unicode_raw_keysyms->len : 0;
+    uint32_t *raw_copy = NULL;
+    if (n_raw > 0) {
+        raw_copy = g_memdup2(state->unicode_raw_keysyms->data, n_raw * sizeof(uint32_t));
+        g_array_set_size(state->unicode_raw_keysyms, 0);
+    }
+
+    if (g_srv.debug_input)
+        log_msg("Unicode commit (%zu bytes, %u keysyms): \"%s\"", strlen(text), n_raw, text);
+
+    gboolean used_klipper = FALSE;
+    if (!state->saved_clipboard) {
+        char *prev = klipper_get_clipboard();
+        if (prev && *prev) {
+            state->saved_clipboard = prev;
+        } else {
+            g_free(prev);
+        }
+    }
+
+    gboolean clip_ok = klipper_set_clipboard(text);
+    if (clip_ok) {
+        used_klipper = TRUE;
+    } else {
+        g_clear_pointer(&state->saved_clipboard, g_free);
+        clip_ok = wl_copy_set_clipboard(text);
+    }
+
+    if (clip_ok) {
+        /* Allow compositor to observe the selection update before pasting */
+        g_usleep(CLIPBOARD_PASTE_SETTLE_US);
+        send_paste_shortcut(state);
+
+        if (used_klipper && state->saved_clipboard) {
+            if (state->clipboard_restore_timer) {
+                g_source_remove(state->clipboard_restore_timer);
+                state->clipboard_restore_timer = 0;
+            }
+            g_free(state->last_injected_text);
+            state->last_injected_text = g_strdup(text);
+            state->clipboard_restore_timer = g_timeout_add(
+                CLIPBOARD_RESTORE_DELAY_MS, on_clipboard_restore_timeout, state);
+        }
+    } else if (state->portal_session && raw_copy) {
+        log_msg("Clipboard unavailable for Unicode commit; falling back to portal keysym");
+        for (guint i = 0; i < n_raw; i++) {
+            portal_notify_keysym(state->portal_session, raw_copy[i], TRUE);
+            portal_notify_keysym(state->portal_session, raw_copy[i], FALSE);
+        }
+    }
+
+    g_free(raw_copy);
+    g_free(text);
+}
+
+static gboolean on_unicode_flush_timeout(gpointer user_data) {
+    SessionState *state = user_data;
+    if (state->csu_state != CSU_IDLE || state->deferred_mod_count > 0) {
+        /* A Ctrl+Shift+U character is mid-sequence; wait briefly so it joins this batch */
+        state->unicode_flush_timer = g_timeout_add(
+            UNICODE_FLUSH_DELAY_MS, on_unicode_flush_timeout, state);
+        return G_SOURCE_REMOVE;
+    }
+    state->unicode_flush_timer = 0;
+    flush_unicode_buffer(state);
+    return G_SOURCE_REMOVE;
+}
+
+static void csu_reset(SessionState *state) {
+    if (state->csu_timer) {
+        g_source_remove(state->csu_timer);
+        state->csu_timer = 0;
+    }
+    state->csu_state = CSU_IDLE;
+    state->csu_u_down = FALSE;
+    state->csu_ctrl_code = 0;
+    state->csu_shift_code = 0;
+    state->csu_hex_len = 0;
+    state->csu_hex[0] = '\0';
+    state->csu_num_events = 0;
+}
+
+static void csu_abort_and_replay(SessionState *state) {
+    if (state->csu_state == CSU_IDLE) return;
+
+    gboolean u_down = state->csu_u_down;
+    uint32_t ctrl_code = state->csu_ctrl_code;
+    uint32_t shift_code = state->csu_shift_code;
+    RawKeyEvent events[CSU_MAX_EVENTS];
+    int n_events = state->csu_num_events;
+    if (n_events > 0) {
+        memcpy(events, state->csu_events, (size_t)n_events * sizeof(RawKeyEvent));
+    }
+
+    if (g_srv.debug_input)
+        log_msg("Ctrl+Shift+U sequence aborted/replayed (hex='%s', buffered=%d)",
+                state->csu_hex, n_events);
+
+    csu_reset(state);
+    flush_unicode_buffer(state);
+    flush_deferred_mods(state);
+
+    const char *ps = state->portal_session;
+    if (!ps) return;
+
+    gboolean ctrl_held = remote_ctrl_held(state);
+    gboolean shift_held = remote_shift_held(state);
+
+    if (!ctrl_held && ctrl_code)   portal_notify_keycode(ps, ctrl_code, TRUE);
+    if (!shift_held && shift_code) portal_notify_keycode(ps, shift_code, TRUE);
+    portal_notify_keycode(ps, KEY_U, TRUE);
+    if (!u_down)                   portal_notify_keycode(ps, KEY_U, FALSE);
+    if (!shift_held && shift_code) portal_notify_keycode(ps, shift_code, FALSE);
+    if (!ctrl_held && ctrl_code)   portal_notify_keycode(ps, ctrl_code, FALSE);
+
+    for (int i = 0; i < n_events; i++) {
+        portal_notify_keycode(ps, events[i].keycode, events[i].pressed);
+    }
+}
+
+static gboolean on_csu_timeout(gpointer user_data) {
+    SessionState *state = user_data;
+    state->csu_timer = 0;
+    csu_abort_and_replay(state);
+    return G_SOURCE_REMOVE;
+}
+
+static void csu_arm_timer(SessionState *state) {
+    if (state->csu_timer) {
+        g_source_remove(state->csu_timer);
+    }
+    state->csu_timer = g_timeout_add(CSU_TIMEOUT_MS, on_csu_timeout, state);
+}
+
+static void handle_keyboard_keysym(SessionState *state, uint32_t keysym, gboolean pressed);
+
+static void reset_keyboard_state(SessionState *state) {
+    if (!state) return;
+    csu_reset(state);
+    state->csu_swallow_commit_up = 0;
+    if (state->deferred_mod_timer) {
+        g_source_remove(state->deferred_mod_timer);
+        state->deferred_mod_timer = 0;
+    }
+    if (state->unicode_flush_timer) {
+        g_source_remove(state->unicode_flush_timer);
+        state->unicode_flush_timer = 0;
+    }
+    if (state->clipboard_restore_timer) {
+        g_source_remove(state->clipboard_restore_timer);
+        state->clipboard_restore_timer = 0;
+    }
+    if (state->unicode_buf)
+        g_string_truncate(state->unicode_buf, 0);
+    if (state->unicode_raw_keysyms)
+        g_array_set_size(state->unicode_raw_keysyms, 0);
+    g_clear_pointer(&state->saved_clipboard, g_free);
+    g_clear_pointer(&state->last_injected_text, g_free);
+
+    if (state->portal_session) {
+        for (int i = 0; i < state->num_active_keysyms; i++) {
+            portal_notify_keycode(state->portal_session,
+                                  state->active_keysyms[i].evdev_code, FALSE);
+        }
+        /* Release any remote modifiers that were already sent down to portal */
+        const struct { gboolean held; uint32_t code; } mods[] = {
+            { state->remote_lshift, KEY_LEFTSHIFT },
+            { state->remote_rshift, KEY_RIGHTSHIFT },
+            { state->remote_lctrl,  KEY_LEFTCTRL },
+            { state->remote_rctrl,  KEY_RIGHTCTRL },
+            { state->remote_lalt,   KEY_LEFTALT },
+            { state->remote_ralt,   KEY_RIGHTALT },
+            { state->remote_lmeta,  KEY_LEFTMETA },
+            { state->remote_rmeta,  KEY_RIGHTMETA },
+        };
+        for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+            if (mods[i].held && !drop_deferred_mod(state, mods[i].code)) {
+                portal_notify_keycode(state->portal_session, mods[i].code, FALSE);
+            }
+        }
+    }
+    state->deferred_mod_count = 0;
+    state->num_active_keysyms = 0;
+    release_synth_shift(state);
+    state->remote_lshift = FALSE;
+    state->remote_rshift = FALSE;
+    state->remote_lctrl  = FALSE;
+    state->remote_rctrl  = FALSE;
+    state->remote_lalt   = FALSE;
+    state->remote_ralt   = FALSE;
+    state->remote_lmeta  = FALSE;
+    state->remote_rmeta  = FALSE;
+}
+
+static void handle_keyboard_keycode(SessionState *state, uint32_t keycode, gboolean pressed) {
+    const char *ps = state->portal_session;
+    if (keycode == 0) {
+        if (g_srv.debug_input)
+            log_msg("NotifyKeyboardKeycode(0, %d) ignored", pressed ? 1 : 0);
+        return;
+    }
+
+    if (g_srv.debug_input)
+        log_msg("NotifyKeyboardKeycode(keycode=%u, pressed=%d) [csu=%d]",
+                keycode, pressed ? 1 : 0, (int)state->csu_state);
+
+    if (state->csu_swallow_commit_up) {
+        uint32_t swallow = state->csu_swallow_commit_up;
+        state->csu_swallow_commit_up = 0;
+        if (!pressed && keycode == swallow)
+            return;
+    }
+
+    if (g_srv.csu_enabled) {
+        if (state->csu_state == CSU_WAIT_RELEASE) {
+            if (keycode == KEY_U && !pressed) {
+                state->csu_u_down = FALSE;
+                if (!state->csu_u_down && !remote_ctrl_held(state) && !remote_shift_held(state))
+                    state->csu_state = CSU_COLLECT_HEX;
+                csu_arm_timer(state);
+                return;
+            }
+            if ((keycode == KEY_LEFTSHIFT || keycode == KEY_RIGHTSHIFT ||
+                 keycode == KEY_LEFTCTRL || keycode == KEY_RIGHTCTRL) && !pressed) {
+                update_remote_modifier(state, keycode, FALSE);
+                if (!drop_deferred_mod(state, keycode)) {
+                    portal_notify_keycode(ps, keycode, FALSE);
+                }
+                if (!state->csu_u_down && !remote_ctrl_held(state) && !remote_shift_held(state))
+                    state->csu_state = CSU_COLLECT_HEX;
+                csu_arm_timer(state);
+                return;
+            }
+            csu_abort_and_replay(state);
+        } else if (state->csu_state == CSU_COLLECT_HEX) {
+            char hx = evdev_to_hex_char(keycode);
+            if (hx != 0) {
+                if (pressed) {
+                    if (state->csu_hex_len < CSU_MAX_HEX &&
+                        state->csu_num_events < CSU_MAX_EVENTS) {
+                        state->csu_hex[state->csu_hex_len++] = hx;
+                        state->csu_hex[state->csu_hex_len] = '\0';
+                        state->csu_events[state->csu_num_events++] = (RawKeyEvent){ keycode, TRUE };
+                        csu_arm_timer(state);
+                        return;
+                    }
+                    csu_abort_and_replay(state);
+                } else {
+                    if (state->csu_num_events < CSU_MAX_EVENTS) {
+                        state->csu_events[state->csu_num_events++] = (RawKeyEvent){ keycode, FALSE };
+                    }
+                    csu_arm_timer(state);
+                    return;
+                }
+            } else if ((keycode == KEY_ENTER || keycode == KEY_KPENTER || keycode == KEY_SPACE) &&
+                       pressed && state->csu_hex_len >= 1) {
+                unsigned long cp = strtoul(state->csu_hex, NULL, 16);
+                if (cp > 0 && cp <= 0x10fffful && !(cp >= 0xd800ul && cp <= 0xdffful)) {
+                    if (g_srv.debug_input)
+                        log_msg("Decoded Ctrl+Shift+U hex '%s' -> U+%04lX", state->csu_hex, cp);
+                    csu_reset(state);
+                    state->csu_swallow_commit_up = keycode;
+                    uint32_t sym = 0x01000000u | (uint32_t)cp;
+                    handle_keyboard_keysym(state, sym, TRUE);
+                    handle_keyboard_keysym(state, sym, FALSE);
+                    return;
+                }
+                csu_abort_and_replay(state);
+            } else {
+                csu_abort_and_replay(state);
+            }
+        } else {
+            /* CSU_IDLE: check for Ctrl+Shift+U start or Ctrl/Shift defer */
+            if (pressed && keycode == KEY_U &&
+                remote_ctrl_held(state) && remote_shift_held(state) &&
+                !remote_alt_meta_held(state)) {
+                if (state->deferred_mod_timer) {
+                    g_source_remove(state->deferred_mod_timer);
+                    state->deferred_mod_timer = 0;
+                }
+                state->csu_state = CSU_WAIT_RELEASE;
+                state->csu_u_down = TRUE;
+                state->csu_ctrl_code = state->remote_lctrl ? KEY_LEFTCTRL : KEY_RIGHTCTRL;
+                state->csu_shift_code = state->remote_lshift ? KEY_LEFTSHIFT : KEY_RIGHTSHIFT;
+                state->csu_hex_len = 0;
+                state->csu_hex[0] = '\0';
+                state->csu_num_events = 0;
+                csu_arm_timer(state);
+                return;
+            }
+            if (pressed && !remote_alt_meta_held(state) && state->deferred_mod_count < 2) {
+                if ((keycode == KEY_LEFTCTRL || keycode == KEY_RIGHTCTRL) &&
+                    !remote_ctrl_held(state)) {
+                    update_remote_modifier(state, keycode, TRUE);
+                    push_deferred_mod(state, keycode);
+                    return;
+                }
+                if ((keycode == KEY_LEFTSHIFT || keycode == KEY_RIGHTSHIFT) &&
+                    remote_ctrl_held(state) && !remote_shift_held(state)) {
+                    update_remote_modifier(state, keycode, TRUE);
+                    push_deferred_mod(state, keycode);
+                    return;
+                }
+            }
+        }
+    }
+
+    flush_deferred_mods(state);
+    if (!g_srv.csu_enabled || !evdev_is_modifier(keycode)) {
+        flush_unicode_buffer(state);
+    }
+
+    if (evdev_is_modifier(keycode)) {
+        update_remote_modifier(state, keycode, pressed);
+        if ((keycode == KEY_LEFTSHIFT || keycode == KEY_RIGHTSHIFT) && !pressed) {
+            state->synth_shift_active = FALSE;
+        }
+    } else if (pressed && state->synth_shift_active) {
+        /* Clear any leftover synthesized shift before injecting a raw keycode */
+        release_synth_shift(state);
+    }
+
+    portal_notify_keycode(ps, keycode, pressed);
+}
+
+static void handle_keyboard_keysym(SessionState *state, uint32_t keysym, gboolean pressed) {
+    const char *ps = state->portal_session;
+    if (keysym == 0) {
+        if (g_srv.debug_input)
+            log_msg("NotifyKeyboardKeysym(0, %d) ignored", pressed ? 1 : 0);
+        return;
+    }
+
+    csu_abort_and_replay(state);
+    flush_deferred_mods(state);
+
+    if (g_srv.keysym_mode == KEYSYM_MODE_PORTAL) {
+        if (g_srv.debug_input)
+            log_msg("NotifyKeyboardKeysym(keysym=0x%x, pressed=%d) -> portal passthrough",
+                    keysym, pressed ? 1 : 0);
+        portal_notify_keysym(ps, keysym, pressed);
+        return;
+    }
+
+    KeysymEvdevMap km;
+    if (keysym_to_evdev(keysym, &km)) {
+        flush_unicode_buffer(state);
+
+        if (g_srv.debug_input)
+            log_msg("NotifyKeyboardKeysym(0x%x, %d) -> evdev=%u shift=%d",
+                    keysym, pressed ? 1 : 0, km.evdev_code, km.need_shift);
+
+        if (evdev_is_modifier(km.evdev_code)) {
+            update_remote_modifier(state, km.evdev_code, pressed);
+            if ((km.evdev_code == KEY_LEFTSHIFT || km.evdev_code == KEY_RIGHTSHIFT) && !pressed) {
+                state->synth_shift_active = FALSE;
+            }
+            portal_notify_keycode(ps, km.evdev_code, pressed);
+            return;
+        }
+
+        if (pressed) {
+            if (km.need_shift) {
+                if (!remote_shift_held(state) && !state->synth_shift_active) {
+                    portal_notify_keycode(ps, KEY_LEFTSHIFT, TRUE);
+                    state->synth_shift_active = TRUE;
+                }
+            } else if (state->synth_shift_active) {
+                release_synth_shift(state);
+            }
+            portal_notify_keycode(ps, km.evdev_code, TRUE);
+            record_active_keysym(state, keysym, km.evdev_code, km.need_shift);
+        } else {
+            uint32_t evdev_code = km.evdev_code;
+            remove_active_keysym(state, keysym, &evdev_code);
+            portal_notify_keycode(ps, evdev_code, FALSE);
+            if (state->synth_shift_active && !has_active_shifted_keysym(state)) {
+                release_synth_shift(state);
+            }
+        }
+        return;
+    }
+
+    uint32_t cp = keysym_to_unicode(keysym);
+    if (cp >= 0x80u && g_srv.unicode_mode == UNICODE_MODE_CLIPBOARD) {
+        if (!pressed) {
+            if (g_srv.debug_input)
+                log_msg("NotifyKeyboardKeysym(0x%x, 0) -> unicode release ignored", keysym);
+            return;
+        }
+        char utf8[8];
+        int n = g_unichar_to_utf8((gunichar)cp, utf8);
+        if (n > 0) {
+            if (!state->unicode_buf)
+                state->unicode_buf = g_string_new(NULL);
+            if (!state->unicode_raw_keysyms)
+                state->unicode_raw_keysyms = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+            g_string_append_len(state->unicode_buf, utf8, n);
+            g_array_append_val(state->unicode_raw_keysyms, keysym);
+
+            if (g_srv.debug_input)
+                log_msg("NotifyKeyboardKeysym(0x%x, 1) -> buffered U+%04X (buf_len=%zu)",
+                        keysym, cp, state->unicode_buf->len);
+
+            if (state->unicode_buf->len >= 512) {
+                flush_unicode_buffer(state);
+            } else {
+                if (state->unicode_flush_timer)
+                    g_source_remove(state->unicode_flush_timer);
+                state->unicode_flush_timer = g_timeout_add(
+                    UNICODE_FLUSH_DELAY_MS, on_unicode_flush_timeout, state);
+            }
+            return;
+        }
+    }
+
+    flush_unicode_buffer(state);
+    if (g_srv.debug_input)
+        log_msg("NotifyKeyboardKeysym(0x%x, %d) -> portal fallback",
+                keysym, pressed ? 1 : 0);
+    portal_notify_keysym(ps, keysym, pressed);
+}
+
 /* ---------------- RemoteDesktop ---------------- */
 
 static GVariant *handle_rd_session_prop(GDBusConnection *conn, const gchar *sender,
@@ -1055,40 +2007,31 @@ static void handle_rd_session(GDBusConnection *conn, const gchar *sender,
         guint32 keycode = 0;
         gboolean pressed = FALSE;
         g_variant_get(params, "(ub)", &keycode, &pressed);
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyKeyboardKeycode",
-            g_variant_new("(oa{sv}iu)", ps, NULL, (gint32)keycode, pressed ? 1u : 0u),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        handle_keyboard_keycode(state, keycode, pressed);
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyKeyboardKeysym") == 0) {
         guint32 keysym = 0;
         gboolean pressed = FALSE;
         g_variant_get(params, "(ub)", &keysym, &pressed);
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyKeyboardKeysym",
-            g_variant_new("(oa{sv}iu)", ps, NULL, (gint32)keysym, pressed ? 1u : 0u),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        handle_keyboard_keysym(state, keysym, pressed);
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyPointerButton") == 0) {
         gint32 button = 0;
         gboolean pressed = FALSE;
         g_variant_get(params, "(ib)", &button, &pressed);
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyPointerButton",
-            g_variant_new("(oa{sv}iu)", ps, NULL, button, pressed ? 1u : 0u),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        csu_abort_and_replay(state);
+        flush_deferred_mods(state);
+        if (pressed) flush_unicode_buffer(state);
+        if (g_srv.debug_input)
+            log_msg("NotifyPointerButton(button=%d, pressed=%d)", button, pressed ? 1 : 0);
+        portal_enqueue_generic(
+            "NotifyPointerButton",
+            g_variant_new("(oa{sv}iu)", ps, NULL, button, pressed ? 1u : 0u));
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyPointerMotionRelative") == 0) {
         gdouble dx = 0.0, dy = 0.0;
         g_variant_get(params, "(dd)", &dx, &dy);
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyPointerMotion",
-            g_variant_new("(oa{sv}dd)", ps, NULL, dx, dy),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        portal_enqueue_motion_rel(ps, dx, dy);
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyPointerMotionAbsolute") == 0) {
         const gchar *stream_path = NULL;
@@ -1096,34 +2039,47 @@ static void handle_rd_session(GDBusConnection *conn, const gchar *sender,
         g_variant_get(params, "(&sdd)", &stream_path, &x, &y);
         StreamState *st = g_hash_table_lookup(g_srv.streams, stream_path);
         guint32 pw_node = st ? st->node_id : 0;
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyPointerMotionAbsolute",
-            g_variant_new("(oa{sv}udd)", ps, NULL, pw_node, x, y),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        portal_enqueue_motion_abs(ps, pw_node, x, y);
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyPointerAxis") == 0) {
         gdouble dx = 0.0, dy = 0.0;
         guint32 flags = 0;
         g_variant_get(params, "(ddu)", &dx, &dy, &flags);
-        (void)flags;
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyPointerAxis",
-            g_variant_new("(oa{sv}dd)", ps, NULL, dx, dy),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        flush_deferred_mods(state);
+        if (g_srv.invert_scroll) {
+            dx = -dx;
+            dy = -dy;
+        }
+        if (g_srv.debug_input)
+            log_msg("NotifyPointerAxis(dx=%.2f, dy=%.2f, flags=%u, invert=%d)",
+                    dx, dy, flags, g_srv.invert_scroll ? 1 : 0);
+        GVariantBuilder opts_b;
+        g_variant_builder_init(&opts_b, G_VARIANT_TYPE("a{sv}"));
+        if (flags & 1u) {
+            g_variant_builder_add(&opts_b, "{sv}", "finish", g_variant_new_boolean(TRUE));
+        }
+        portal_enqueue_generic(
+            "NotifyPointerAxis",
+            g_variant_new("(o@a{sv}dd)", ps, g_variant_builder_end(&opts_b), dx, dy));
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else if (strcmp(method, "NotifyPointerAxisDiscrete") == 0) {
         guint32 axis = 0;
         gint32 steps = 0;
         g_variant_get(params, "(ui)", &axis, &steps);
-        GVariant *r = portal_call_sync(
-            PORTAL_RD_IFACE, "NotifyPointerAxisDiscrete",
-            g_variant_new("(oa{sv}ui)", ps, NULL, axis, steps),
-            5000, NULL);
-        if (r) g_variant_unref(r);
+        flush_deferred_mods(state);
+        if (g_srv.invert_scroll) {
+            steps = -steps;
+        }
+        if (g_srv.debug_input)
+            log_msg("NotifyPointerAxisDiscrete(axis=%u, steps=%d, invert=%d)",
+                    axis, steps, g_srv.invert_scroll ? 1 : 0);
+        portal_enqueue_generic(
+            "NotifyPointerAxisDiscrete",
+            g_variant_new("(oa{sv}ui)", ps, NULL, axis, steps));
         g_dbus_method_invocation_return_value(invocation, NULL);
     } else {
+        if (g_srv.debug_input)
+            log_msg("RemoteDesktop.Session unknown method: %s", method);
         g_dbus_method_invocation_return_dbus_error(
             invocation, "org.freedesktop.DBus.Error.UnknownMethod", method);
     }
@@ -1376,6 +2332,45 @@ int main(void) {
     g_srv.rd_by_id = g_hash_table_new(g_str_hash, g_str_equal);
     g_srv.sc_sessions = g_hash_table_new(g_str_hash, g_str_equal);
     g_srv.streams = g_hash_table_new(g_str_hash, g_str_equal);
+    g_srv.portal_queue = g_queue_new();
+
+    const char *env_dbg = g_getenv("UUYC_INPUT_DEBUG");
+    g_srv.debug_input = (env_dbg && env_dbg[0] == '1');
+
+    const char *env_csu = g_getenv("UUYC_CTRL_SHIFT_U");
+    g_srv.csu_enabled = !(env_csu && env_csu[0] == '0');
+
+    const char *env_inv = g_getenv("UUYC_INVERT_SCROLL");
+    g_srv.invert_scroll = !(env_inv && env_inv[0] == '0');
+
+    const char *env_ks = g_getenv("UUYC_KEYSYM_MODE");
+    if (env_ks && strcmp(env_ks, "portal") == 0)
+        g_srv.keysym_mode = KEYSYM_MODE_PORTAL;
+    else
+        g_srv.keysym_mode = KEYSYM_MODE_EVDEV;
+
+    const char *env_uni = g_getenv("UUYC_UNICODE_MODE");
+    if (env_uni && strcmp(env_uni, "portal") == 0)
+        g_srv.unicode_mode = UNICODE_MODE_PORTAL;
+    else
+        g_srv.unicode_mode = UNICODE_MODE_CLIPBOARD;
+
+    const char *env_paste = g_getenv("UUYC_UNICODE_PASTE");
+    if (env_paste && strcmp(env_paste, "ctrl_shift_v") == 0)
+        g_srv.paste_shortcut = PASTE_CTRL_SHIFT_V;
+    else if (env_paste && strcmp(env_paste, "shift_insert") == 0)
+        g_srv.paste_shortcut = PASTE_SHIFT_INSERT;
+    else
+        g_srv.paste_shortcut = PASTE_CTRL_V;
+
+    log_msg("Keyboard mapping config: csu=%d invert_scroll=%d keysym=%s unicode=%s paste=%s debug=%d",
+            g_srv.csu_enabled ? 1 : 0,
+            g_srv.invert_scroll ? 1 : 0,
+            g_srv.keysym_mode == KEYSYM_MODE_EVDEV ? "evdev" : "portal",
+            g_srv.unicode_mode == UNICODE_MODE_CLIPBOARD ? "clipboard" : "portal",
+            g_srv.paste_shortcut == PASTE_CTRL_SHIFT_V ? "ctrl_shift_v" :
+            (g_srv.paste_shortcut == PASTE_SHIFT_INSERT ? "shift_insert" : "ctrl_v"),
+            g_srv.debug_input ? 1 : 0);
 
     GError *err = NULL;
     g_srv.conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
