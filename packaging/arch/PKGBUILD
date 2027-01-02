@@ -1,5 +1,5 @@
 pkgname=uuyc-wayland-bridge
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Generic Wayland to GNOME Mutter D-Bus bridge for UU Remote (uuyc) on non-GNOME compositors"
 arch=('x86_64')

@@ -1,5 +1,5 @@
 PKGNAME := uuyc-wayland-bridge
-VERSION := 0.1.0
+VERSION := 0.1.1
 ARCH    ?= $(shell dpkg --print-architecture 2>/dev/null || echo amd64)
 
 CC              ?= gcc
